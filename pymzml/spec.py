@@ -1254,8 +1254,11 @@ class Spectrum(MsData):
         if is_profile is not None or self.reprofiled:  # check if spec is a profile spec
             tmp = []
             if self._peak_dict["reprofiled"] is not None:
-                i_array = [i for mz, i in self.peaks("reprofiled")]
-                mz_array = [mz for mz, i in self.peaks("reprofiled")]
+                mz_array = []
+                i_array = []
+                for mz, intensity in self.peaks("reprofiled"):
+                    mz_array.append(mz)
+                    i_array.append(intensity)
             else:
                 i_array = self.i
                 mz_array = self.mz
