@@ -1,0 +1,98 @@
+name: Compare consecutive MS1 scan pairs and test the wheel
+on:
+  push:
+    branches: [verify/centroid-ms1-batch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Python 3.14 MS1 batch and wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a7a4f16e1a0ff9b3fdf5da6a59995f55e49ca9f8
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Verify both revisions
+        run: |
+          git rev-parse HEAD HEAD^
+          test "$(git rev-parse HEAD)" = a7a4f16e1a0ff9b3fdf5da6a59995f55e49ca9f8
+          test "$(git rev-parse HEAD^)" = 280099e281da9eec488bf7b97928a743438197b3
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          lscpu | grep -E 'Model name|Architecture'
+          python -V
+      - name: Build and install the release wheel
+        run: |
+          git worktree add --detach ../baseline HEAD^
+          python -m pip install --only-binary :all: uv==0.14.0 pytest==9.2.0
+          uv build
+          python -m pip install dist/*.whl
+      - name: Measure alternating batches of MS1 pairs from BSA1
+        run: |
+          python -u - <<'PY'
+          import json, os, pathlib, statistics, subprocess, sys, platform
+          import numpy as np
+          print("ENV",platform.platform(),sys.version,np.__version__)
+          worker=r"""
+          from pathlib import Path
+          import time, sys, contextlib, json
+          import numpy as np
+          import pymzml
+          from pymzml.spec import Spectrum
+          from pymzml.run import Reader
+          assert Path(pymzml.spec.__file__).resolve()==Path("pymzml/spec.py").resolve()
+          def run():
+              results=[]
+              pending=None
+              with Reader("tests/data/BSA1.mzML.gz") as reader:
+                  for spec in reader:
+                      if not isinstance(spec,Spectrum) or spec.ms_level!=1 or not len(spec.peaks("raw")):
+                          continue
+                      if pending is None:
+                          pending=spec
+                          continue
+                      pending+=spec
+                      results.append((pending.ID,spec.ID,pending.peaks("centroided")))
+                      pending=None
+                      if len(results)==100:
+                          break
+              return results
+          with contextlib.redirect_stdout(sys.stderr):
+              start=time.perf_counter_ns()
+              results=run()
+              elapsed=(time.perf_counter_ns()-start)*1e-6
+          assert len(results)>1
+          print(json.dumps([elapsed,[(str(i),str(j),arr.shape,arr.dtype.str,arr.tobytes().hex()) for i,j,arr in results]]))
+          """
+          roots={'old':pathlib.Path('../baseline').resolve(),'new':pathlib.Path.cwd()}
+          ref=None
+          durations=[]
+          for k in range(9):
+              times={}
+              for key in (('old','new') if k%2 else ('new','old')):
+                  env={**os.environ,'PYTHONPATH':str(roots[key])}
+                  t,records=json.loads(subprocess.check_output([sys.executable,'-c',worker],cwd=roots[key],env=env))
+                  times[key]=t
+                  if ref is None:
+                      ref=records
+                      print("DATA MS1 pairs",len(records),"first",records[0][:2],"last",records[-1][:2],"peaks",sum(a[2][0] for a in records))
+                  assert ref==records
+              print("PAIR",k,times,round(100*(1-times["new"]/times["old"]),4))
+              if k:
+                  durations.append((times["old"],times["new"]))
+          print("PASS MS1 all IDs, order, dtypes, shapes and centroid bytes identical in 18 runs")
+          print("RESULT MS1 ms",*[round(statistics.median(col),3) for col in zip(*durations)],"paired saving %",round(statistics.median(100*(1-b/a) for a,b in durations),3),"wins",sum(b<a for a,b in durations))
+          PY
+      - name: Installed package tests
+        if: success() || failure()
+        run: pytest -q --installed-package tests/installed_package tests/journeys --tb=short
