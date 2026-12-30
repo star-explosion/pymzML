@@ -1,0 +1,109 @@
+name: Check centroiding on Windows using the upstream no_deconvolution environment
+on:
+  push:
+    branches: [verify/centroid-windows-a7a4f16]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'star-explosion/pymzML'
+    runs-on: windows-latest
+    timeout-minutes: 16
+    env:
+      PYTHONHASHSEED: '0'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a7a4f16e1a0ff9b3fdf5da6a59995f55e49ca9f8
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Verify the exact candidate and parent, then run upstream tests
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^
+          test "$(git rev-parse HEAD)" = a7a4f16e1a0ff9b3fdf5da6a59995f55e49ca9f8
+          test "$(git rev-parse HEAD^)" = 280099e281da9eec488bf7b97928a743438197b3
+          git diff --check HEAD^ HEAD
+          git diff --name-only HEAD^ HEAD
+          git worktree add --detach ../baseline HEAD^
+          python -V
+          python -m pip install --only-binary :all: tox==4.32.0
+          tox -e no_deconvolution -- -q --tb=short
+      - name: Check public results on empty and unordered inputs and consecutive 2, 4 and 8 scan sums
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          cmp tests/data/BSA1.mzML.gz ../baseline/tests/data/BSA1.mzML.gz
+          .tox/no_deconvolution/Scripts/python.exe -u - <<'PY'
+          import json, platform, subprocess, sys, os
+          from pathlib import Path
+          import numpy as np
+          print('ENV', platform.platform(), platform.processor(), sys.version, np.__version__)
+          driver = """
+          import contextlib, sys, json, numpy as np
+          from pathlib import Path
+          import pymzml.spec
+          from pymzml.spec import Spectrum
+          from pymzml.run import Reader
+          assert Path(pymzml.spec.__file__).resolve()==Path('pymzml/spec.py').resolve()
+          results=[]
+          def record(ids, peaks):
+              a=np.asarray(peaks)
+              assert a.dtype.kind=='f'
+              results.append([ids, a.shape, a.dtype.str, a.tobytes().hex()])
+          with contextlib.redirect_stdout(sys.stderr):
+              for expected in [[],[(500.0004,10.),(700.0003,20.)]]:
+                  s=Spectrum(measured_precision=5e-6)
+                  s.set_peaks(expected[::-1],'raw')
+                  s.peaks('reprofiled')
+                  p=s.peaks('centroided')
+                  np.testing.assert_allclose(p,expected,rtol=5e-6)
+                  record([],p)
+              for count in (2,4,8):
+                  n=0
+                  ids=[]
+                  with Reader('tests/data/BSA1.mzML.gz') as reader:
+                      for scan in reader:
+                          if not isinstance(scan,Spectrum) or scan.ms_level!=1 or not len(scan.peaks('raw')):
+                              continue
+                          ids.append(str(scan.ID))
+                          if len(ids)==1:
+                              batch=scan
+                          else:
+                              batch+=scan
+                          if len(ids)==count:
+                              result=batch.peaks('centroided')
+                              assert len(result)>0
+                              record(ids,result)
+                              n+=1
+                              ids=[]
+                              if n==12:
+                                  break
+                  assert n==12
+          print(json.dumps(results))
+          """
+          expected=None
+          for folder in ('../baseline','.'):
+              root=Path(folder).resolve()
+              data=json.loads(subprocess.check_output([sys.executable,'-c',driver],cwd=root,env={**os.environ,'PYTHONPATH':str(root)}))
+              assert len(data)==38
+              print('CHECK',folder,'empty and two isolated peaks',data[0][1],data[1][1])
+              for n in (2,4,8):
+                  sizes=[z[1][0] for z in data if len(z[0])==n]
+                  assert len(sizes)==12
+                  print('CHECK',folder,'MS1 per group',n,'groups',len(sizes),'peaks',sum(sizes))
+              if expected is None:
+                  expected=data
+              else:
+                  assert expected==data
+          print('MATCH 36 sums plus two boundary cases, scan IDs, order, shapes, dtypes and bytes')
+          PY
+          git diff --exit-code HEAD -- pymzml/spec.py tests/unit/reprofiled_centroid_test.py
